@@ -606,3 +606,85 @@ test('missing database reports setup and local preview identity never activates 
     await currentUser(new Request('http://localhost:5000/'), {} as Env),
   ).toMatchObject({ sub: 'local-preview' })
 })
+
+test('security headers are set on responses and Cadet AI strictly enforces NCC-only guardrails', async () => {
+  const health = await call('/api/health')
+  expect(health.status).toBe(200)
+  expect(health.headers.get('X-Content-Type-Options')).toBe('nosniff')
+  expect(health.headers.get('X-Frame-Options')).toBe('DENY')
+  expect(health.headers.get('Referrer-Policy')).toBe('strict-origin-when-cross-origin')
+
+  const greeting = await json<{ reply: string }>(
+    await call('/api/chat', 'alice', 'POST', {
+      messages: [{ role: 'user', content: 'Jai Hind' }],
+    }),
+  )
+  expect(greeting.reply).toContain('Cadet AI')
+
+  const nonNcc = await json<{ reply: string; sources: unknown[] }>(
+    await call('/api/chat', 'alice', 'POST', {
+      messages: [{ role: 'user', content: 'Write a python script for sorting numbers' }],
+    }),
+  )
+  expect(nonNcc.reply).toContain('strictly answer ONLY')
+  expect(nonNcc.sources).toHaveLength(0)
+
+  const hinglishWeapon = await json<{ reply: string; sources: { lessonId: string }[] }>(
+    await call('/api/chat', 'alice', 'POST', {
+      messages: [{ role: 'user', content: 'slr ka wazan aur range kya hai' }],
+    }),
+  )
+  expect(hinglishWeapon.reply).toContain('7.62 mm SLR')
+  expect(hinglishWeapon.reply).toContain('300 yards')
+  expect(hinglishWeapon.sources.some((s) => s.lessonId === 'weapon-training')).toBe(true)
+})
+
+test('Google OAuth redirect and callback create a verified cadet session and starter dossier', async () => {
+  const mockFetch = (async (url: string | URL | Request) => {
+    const target = typeof url === 'string' ? url : url.toString()
+    if (target.startsWith('https://oauth2.googleapis.com/token')) {
+      return Response.json({ access_token: 'mock-google-token' })
+    }
+    if (target.startsWith('https://www.googleapis.com/oauth2/v3/userinfo')) {
+      return Response.json({
+        sub: '112233445566',
+        email: 'cadet.rohan@example.com',
+        email_verified: true,
+        name: 'Rohan Singh',
+      })
+    }
+    return new Response('Not found', { status: 404 })
+  }) as unknown as typeof fetch
+
+  const oauthApp = createApp(currentUser, mockFetch)
+  const oauthEnv: Env = {
+    ...env,
+    APP_ORIGIN: 'https://cadetpath.example.test',
+    SESSION_SECRET: 'test-secret-key-for-hmac-signing-1234',
+    GOOGLE_CLIENT_ID: 'mock-google-client-id',
+    GOOGLE_CLIENT_SECRET: 'mock-google-client-secret',
+  }
+
+  const startRes = await oauthApp.request(
+    'https://cadetpath.example.test/api/auth/google?returnTo=%2Fdossier',
+    { headers: { 'X-Forwarded-Proto': 'https' } },
+    oauthEnv,
+  )
+  expect(startRes.status).toBe(302)
+  const location = startRes.headers.get('Location')!
+  const authUrl = new URL(location)
+  expect(authUrl.origin).toBe('https://accounts.google.com')
+  expect(authUrl.searchParams.get('client_id')).toBe('mock-google-client-id')
+  const state = authUrl.searchParams.get('state')!
+  const stateCookie = startRes.headers.get('Set-Cookie')!.split(';')[0]!
+
+  const cbRes = await oauthApp.request(
+    `https://cadetpath.example.test/api/auth/google/callback?code=mock-code&state=${encodeURIComponent(state)}`,
+    { headers: { 'X-Forwarded-Proto': 'https', Cookie: stateCookie } },
+    oauthEnv,
+  )
+  expect(cbRes.status).toBe(302)
+  expect(cbRes.headers.get('Location')).toBe('/#/dossier')
+  const setCookieHeader = cbRes.headers.get('Set-Cookie') ?? ''
+  expect(setCookieHeader).toContain('cadetpath_session=')
+})

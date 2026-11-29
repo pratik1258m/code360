@@ -57,6 +57,11 @@ const schema = [
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS auth_rate_limits (
+    key TEXT PRIMARY KEY,
+    count INTEGER NOT NULL,
+    reset_at INTEGER NOT NULL
+  )`,
 ]
 
 const ready = new WeakMap<D1Database, Promise<void>>()
@@ -340,4 +345,32 @@ export async function getOrCreateSecret(db: D1Database): Promise<string> {
     .bind('session_secret')
     .first<{ value: string }>()
   return stored?.value ?? value
+}
+
+export async function checkAuthRateLimit(
+  db: D1Database,
+  key: string,
+  maxAttempts = 15,
+  windowMs = 15 * 60 * 1000,
+): Promise<{ allowed: boolean; retryAfterSec: number }> {
+  const now = Date.now()
+  const resetAt = now + windowMs
+  const row = await db
+    .prepare(
+      `INSERT INTO auth_rate_limits (key, count, reset_at)
+       VALUES (?, 1, ?)
+       ON CONFLICT(key) DO UPDATE SET
+         count = CASE WHEN auth_rate_limits.reset_at <= ? THEN 1 ELSE auth_rate_limits.count + 1 END,
+         reset_at = CASE WHEN auth_rate_limits.reset_at <= ? THEN ? ELSE auth_rate_limits.reset_at END
+       RETURNING count, reset_at`,
+    )
+    .bind(key, resetAt, now, now, resetAt)
+    .first<{ count: number; reset_at: number }>()
+
+  if (!row) return { allowed: true, retryAfterSec: 0 }
+  if (row.count > maxAttempts) {
+    const retryAfterSec = Math.max(1, Math.ceil((row.reset_at - now) / 1000))
+    return { allowed: false, retryAfterSec }
+  }
+  return { allowed: true, retryAfterSec: 0 }
 }

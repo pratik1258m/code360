@@ -12,6 +12,7 @@ export type Session = {
   mode: 'local' | 'cadet' | 'freebuff' | 'setup'
   database: boolean
   ai?: 'groq' | 'local'
+  googleAuth?: boolean
 }
 
 export type Announcement = {

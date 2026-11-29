@@ -184,7 +184,7 @@ export default function Exam({
               <div className="field">
                 <span style={{ fontWeight: 560 }}>Questions</span>
                 <div className="segment" style={{ alignSelf: 'flex-start' }}>
-                  {[5, 10, 20, 30]
+                  {[5, 10, 20, 30, 50]
                     .filter((n) => n <= poolSize)
                     .map((n) => (
                       <button

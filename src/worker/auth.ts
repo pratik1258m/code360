@@ -16,6 +16,8 @@ export type Env = {
   ADMIN_PASSWORD?: string
   GROQ_API_KEY?: string
   GROQ_MODEL?: string
+  GOOGLE_CLIENT_ID?: string
+  GOOGLE_CLIENT_SECRET?: string
 }
 
 const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]'])
@@ -159,6 +161,66 @@ export function clearSessionCookie(request: Request): string {
     new URL(request.url).protocol === 'https:' ||
     request.headers.get('x-forwarded-proto')?.split(',')[0]?.trim() === 'https'
   return `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${isHttps ? '; Secure' : ''}`
+}
+
+const OAUTH_STATE_COOKIE = 'cadetpath_oauth_state'
+
+export async function createOAuthStateCookie(
+  nonce: string,
+  returnTo: string,
+  env: Env,
+  request: Request,
+): Promise<string | null> {
+  const secret = await resolveSessionSecret(env)
+  if (!secret) return null
+  const body = toB64Url(
+    new TextEncoder().encode(
+      JSON.stringify({ nonce, returnTo, exp: Date.now() + 10 * 60 * 1000 }),
+    ),
+  )
+  const sig = await hmacSign(body, secret)
+  const isHttps =
+    new URL(request.url).protocol === 'https:' ||
+    request.headers.get('x-forwarded-proto')?.split(',')[0]?.trim() === 'https'
+  return `${OAUTH_STATE_COOKIE}=${body}.${sig}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600${isHttps ? '; Secure' : ''}`
+}
+
+export async function verifyOAuthStateCookie(
+  request: Request,
+  env: Env,
+  expectedNonce: string,
+): Promise<{ returnTo: string } | null> {
+  const token = readCookie(request, OAUTH_STATE_COOKIE)
+  if (!token) return null
+  const [body, sig] = token.split('.')
+  if (!body || !sig) return null
+  const secret = await resolveSessionSecret(env)
+  if (!secret) return null
+  const expected = await hmacSign(body, secret)
+  if (!timingSafeEqual(sig, expected)) return null
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(fromB64Url(body))) as {
+      nonce?: string
+      returnTo?: string
+      exp?: number
+    }
+    if (!parsed.nonce || !parsed.exp || parsed.exp < Date.now()) return null
+    if (!timingSafeEqual(parsed.nonce, expectedNonce)) return null
+    const safeReturn =
+      parsed.returnTo && parsed.returnTo.startsWith('/') && !parsed.returnTo.startsWith('//')
+        ? parsed.returnTo
+        : '/ask'
+    return { returnTo: safeReturn }
+  } catch {
+    return null
+  }
+}
+
+export function clearOAuthStateCookie(request: Request): string {
+  const isHttps =
+    new URL(request.url).protocol === 'https:' ||
+    request.headers.get('x-forwarded-proto')?.split(',')[0]?.trim() === 'https'
+  return `${OAUTH_STATE_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${isHttps ? '; Secure' : ''}`
 }
 
 function readCookie(request: Request, name: string): string | null {

@@ -7,17 +7,21 @@ import { lessonById } from '../content/lessons'
 import type { ChatTurn } from '../shared/types'
 import {
   appOrigin,
+  clearOAuthStateCookie,
   clearSessionCookie,
+  createOAuthStateCookie,
   createSessionCookie,
   currentUser,
   getAuth,
   hashPassword,
   isLocalPreview,
+  verifyOAuthStateCookie,
   verifyPassword,
   type AuthUser,
   type Env,
 } from './auth'
 import {
+  checkAuthRateLimit,
   consumeChatQuota,
   ensureSchema,
   ensureSeeded,
@@ -50,6 +54,14 @@ export function createApp(
   fetcher: typeof fetch = fetch,
 ) {
   const app = new Hono<AppContext>()
+
+  app.use('*', async (c, next) => {
+    c.header('X-Content-Type-Options', 'nosniff')
+    c.header('X-Frame-Options', 'DENY')
+    c.header('Referrer-Policy', 'strict-origin-when-cross-origin')
+    c.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()')
+    await next()
+  })
 
   app.get('/api/health', (c) => c.json({ ok: true }))
   app.use('/api/*', async (c, next) => {
@@ -89,6 +101,9 @@ export function createApp(
       mode,
       database: Boolean(c.env.DB),
       ai: c.env.GROQ_API_KEY?.trim() ? 'groq' : 'local',
+      googleAuth: Boolean(
+        c.env.GOOGLE_CLIENT_ID?.trim() && c.env.GOOGLE_CLIENT_SECRET?.trim(),
+      ),
     })
   })
 
@@ -175,6 +190,15 @@ export function createApp(
       return c.json({ error: 'Password must be between 6 and 128 characters.' }, 400)
 
     const db = c.env.DB!
+    const clientIp =
+      c.req.header('cf-connecting-ip') ||
+      c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ||
+      'local'
+    const limit = await checkAuthRateLimit(db, `register:${clientIp}`, 10, 15 * 60 * 1000)
+    if (!limit.allowed) {
+      c.header('Retry-After', String(limit.retryAfterSec))
+      return c.json({ error: 'Too many registration attempts. Please try again later.' }, 429)
+    }
     const existing = await db
       .prepare('SELECT id FROM users WHERE username = ?')
       .bind(username)
@@ -227,6 +251,15 @@ export function createApp(
     }
     const username = body.username.trim().toLowerCase()
     const db = c.env.DB!
+    const clientIp =
+      c.req.header('cf-connecting-ip') ||
+      c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ||
+      'local'
+    const limit = await checkAuthRateLimit(db, `login:${clientIp}:${username}`, 15, 15 * 60 * 1000)
+    if (!limit.allowed) {
+      c.header('Retry-After', String(limit.retryAfterSec))
+      return c.json({ error: 'Too many login attempts. Please wait 15 minutes and try again.' }, 429)
+    }
     const row = await db
       .prepare('SELECT id, username, name, password_hash, role, created_at FROM users WHERE username = ?')
       .bind(username)
@@ -247,6 +280,150 @@ export function createApp(
   app.post('/api/auth/logout', async (c) => {
     c.header('Set-Cookie', clearSessionCookie(c.req.raw))
     return c.json({ ok: true })
+  })
+
+  // ---- Google OAuth 2.0 (Authorization Code Flow) ------------------------
+  app.get('/api/auth/google', async (c) => {
+    const clientId = c.env.GOOGLE_CLIENT_ID?.trim()
+    const clientSecret = c.env.GOOGLE_CLIENT_SECRET?.trim()
+    if (!clientId || !clientSecret) {
+      return c.json({ error: 'Google sign in is not configured.' }, 503)
+    }
+    const origin = appOrigin(c.req.raw, c.env)
+    if (!origin) {
+      return c.json({ error: 'Could not determine application origin.' }, 400)
+    }
+    const rawReturn = c.req.query('returnTo') ?? '/ask'
+    const returnTo =
+      rawReturn.startsWith('/') && !rawReturn.startsWith('//') && !rawReturn.startsWith('/signin')
+        ? rawReturn
+        : '/ask'
+    const nonce = crypto.randomUUID()
+    const stateCookie = await createOAuthStateCookie(nonce, returnTo, c.env, c.req.raw)
+    if (stateCookie) c.header('Set-Cookie', stateCookie)
+
+    const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth')
+    authUrl.searchParams.set('client_id', clientId)
+    authUrl.searchParams.set('redirect_uri', `${origin}/api/auth/google/callback`)
+    authUrl.searchParams.set('response_type', 'code')
+    authUrl.searchParams.set('scope', 'openid email profile')
+    authUrl.searchParams.set('state', nonce)
+    authUrl.searchParams.set('prompt', 'select_account')
+    return c.redirect(authUrl.toString(), 302)
+  })
+
+  app.get('/api/auth/google/callback', async (c) => {
+    const clientId = c.env.GOOGLE_CLIENT_ID?.trim()
+    const clientSecret = c.env.GOOGLE_CLIENT_SECRET?.trim()
+    if (!clientId || !clientSecret || !c.env.DB) {
+      return c.redirect('/#/signin?error=google_unavailable', 302)
+    }
+    const code = c.req.query('code')
+    const state = c.req.query('state')
+    if (!code || !state) {
+      return c.redirect('/#/signin?error=google_cancelled', 302)
+    }
+
+    const verifiedState = await verifyOAuthStateCookie(c.req.raw, c.env, state)
+    if (!verifiedState) {
+      return c.redirect('/#/signin?error=google_state', 302)
+    }
+
+    const origin = appOrigin(c.req.raw, c.env)
+    if (!origin) {
+      return c.redirect('/#/signin?error=google_origin', 302)
+    }
+
+    try {
+      const tokenRes = await fetcher('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          code,
+          client_id: clientId,
+          client_secret: clientSecret,
+          redirect_uri: `${origin}/api/auth/google/callback`,
+          grant_type: 'authorization_code',
+        }).toString(),
+        signal: AbortSignal.timeout(10_000),
+      })
+      if (!tokenRes.ok) {
+        return c.redirect('/#/signin?error=google_token', 302)
+      }
+      const tokenJson = (await tokenRes.json().catch(() => null)) as {
+        access_token?: string
+      } | null
+      if (!tokenJson?.access_token) {
+        return c.redirect('/#/signin?error=google_token', 302)
+      }
+
+      const userInfoRes = await fetcher('https://www.googleapis.com/oauth2/v3/userinfo', {
+        headers: { Authorization: `Bearer ${tokenJson.access_token}` },
+        signal: AbortSignal.timeout(10_000),
+      })
+      if (!userInfoRes.ok) {
+        return c.redirect('/#/signin?error=google_profile', 302)
+      }
+      const profile = (await userInfoRes.json().catch(() => null)) as {
+        sub?: string
+        email?: string
+        email_verified?: boolean
+        name?: string
+      } | null
+      if (!profile?.sub || !profile?.email || profile.email_verified === false) {
+        return c.redirect('/#/signin?error=google_unverified', 302)
+      }
+
+      const db = c.env.DB
+      const sub = `cadet:google:${profile.sub}`
+      const displayName = (profile.name || profile.email.split('@')[0] || 'NCC Cadet').trim().slice(0, 60)
+      const existing = await db
+        .prepare('SELECT id, name, role FROM users WHERE id = ?')
+        .bind(sub)
+        .first<{ id: string; name: string; role: string }>()
+
+      let role: 'cadet' | 'admin' = 'cadet'
+      let finalName = displayName
+      if (existing) {
+        role = existing.role === 'admin' ? 'admin' : 'cadet'
+        finalName = existing.name || displayName
+      } else {
+        const now = Date.now()
+        const safeEmailHandle = profile.email
+          .split('@')[0]!
+          .toLowerCase()
+          .replace(/[^a-z0-9_.-]/g, '')
+          .slice(0, 20)
+        const username = `${safeEmailHandle || 'cadet'}_${profile.sub.slice(-6)}`
+        const starterDossier = {
+          ...blankDossier,
+          profile: {
+            ...blankDossier.profile,
+            cadetName: displayName,
+            regtNo: username.toUpperCase(),
+          },
+        }
+        await db.batch([
+          db
+            .prepare(
+              'INSERT INTO users (id, username, name, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+            )
+            .bind(sub, username, displayName, 'oauth:google', 'cadet', now),
+          db
+            .prepare('INSERT OR IGNORE INTO dossiers (owner_sub, data, updated_at) VALUES (?, ?, ?)')
+            .bind(sub, JSON.stringify(starterDossier), now),
+        ])
+      }
+
+      const user: AuthUser = { sub, name: finalName, email: profile.email, role }
+      const sessionCookie = await createSessionCookie(user, c.env, c.req.raw)
+      const clearState = clearOAuthStateCookie(c.req.raw)
+      c.header('Set-Cookie', clearState, { append: true })
+      if (sessionCookie) c.header('Set-Cookie', sessionCookie, { append: true })
+      return c.redirect(`/#${verifiedState.returnTo}`, 302)
+    } catch {
+      return c.redirect('/#/signin?error=google_failed', 302)
+    }
   })
 
   // ---- Personal notebook -------------------------------------------------
@@ -471,7 +648,10 @@ export function createApp(
       !Array.isArray(body.camps) ||
       body.parades.length > 500 ||
       body.firing.length > 500 ||
-      body.camps.length > 200
+      body.camps.length > 200 ||
+      body.parades.some((p) => !p || typeof p !== 'object' || Array.isArray(p)) ||
+      body.firing.some((f) => !f || typeof f !== 'object' || Array.isArray(f)) ||
+      body.camps.some((cm) => !cm || typeof cm !== 'object' || Array.isArray(cm))
     ) {
       return c.json({ error: 'Send a valid cadet dossier.' }, 400)
     }

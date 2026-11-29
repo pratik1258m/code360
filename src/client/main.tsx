@@ -1,24 +1,25 @@
-import { useCallback, useEffect, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { Announcement, Attempt, Progress, Session } from '../shared/types'
 import { api, post } from './api'
-import AdminPage from './pages/AdminPage'
-import Ask from './pages/Ask'
-import BookView from './pages/BookView'
-import CadetDossier from './pages/CadetDossier'
-import Exam from './pages/Exam'
 import Home from './pages/Home'
-import Learn from './pages/Learn'
-import LessonView from './pages/LessonView'
-import MapLab from './pages/MapLab'
-import ObstacleCourse from './pages/ObstacleCourse'
-import ProgressPage from './pages/ProgressPage'
 import SignIn from './pages/SignIn'
-import SSBPrep from './pages/SSBPrep'
-import WeaponsLab from './pages/WeaponsLab'
-import WrittenExam from './pages/WrittenExam'
 import { Icon } from './ui'
 import './style.css'
+
+const AdminPage = lazy(() => import('./pages/AdminPage'))
+const Ask = lazy(() => import('./pages/Ask'))
+const BookView = lazy(() => import('./pages/BookView'))
+const CadetDossier = lazy(() => import('./pages/CadetDossier'))
+const Exam = lazy(() => import('./pages/Exam'))
+const Learn = lazy(() => import('./pages/Learn'))
+const LessonView = lazy(() => import('./pages/LessonView'))
+const MapLab = lazy(() => import('./pages/MapLab'))
+const ObstacleCourse = lazy(() => import('./pages/ObstacleCourse'))
+const ProgressPage = lazy(() => import('./pages/ProgressPage'))
+const SSBPrep = lazy(() => import('./pages/SSBPrep'))
+const WeaponsLab = lazy(() => import('./pages/WeaponsLab'))
+const WrittenExam = lazy(() => import('./pages/WrittenExam'))
 
 const PRIMARY_NAV = [
   { href: '#/', label: 'Home' },
@@ -466,7 +467,15 @@ function App() {
             <p className="empty">Setting out the map…</p>
           </div>
         ) : (
-          page
+          <Suspense
+            fallback={
+              <div className="shell page">
+                <p className="empty">Loading module…</p>
+              </div>
+            }
+          >
+            {page}
+          </Suspense>
         )}
       </main>
 

@@ -15,21 +15,55 @@ import type { ChatReply, ChatSource, ChatTurn } from '../shared/types'
 // network failure) it falls back to the deterministic in-app engine.
 
 const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions'
-const DEFAULT_GROQ_MODEL = 'qwen/qwen3.8-27b'
-const FALLBACK_GROQ_MODELS = ['openai/gpt-oss-120b', 'openai/gpt-oss-20b']
+const DEFAULT_GROQ_MODEL = 'llama-3.3-70b-versatile'
+const FALLBACK_GROQ_MODELS = ['llama-3.1-8b-instant', 'openai/gpt-oss-120b']
 
 const STOP = new Set(
-  `a am an and are as at be been but by can could do does for from go has have he how i if in into is it its me my no not of on or our ok okay should so than that the their them there these they this to up us was we were what when where which who why will with you your give tell explain about please cadet ncc`.split(
+  `a am an and are as at be been but by can could do does for from go has have he how i if in into is it its me my no not of on or our ok okay should so than that the their them there these they this to up us was we were what when where which who why will with you your give tell explain about please cadet ncc kya hai kitna kitne hota hoti kaise ka ki ke me mein ko se par`.split(
     ' ',
   ),
 )
 
-const words = (text: string) =>
-  text
+const HINGLISH_SYNONYMS: Record<string, string[]> = {
+  wazan: ['weight'],
+  bhar: ['weight'],
+  lambai: ['length'],
+  kadam: ['pace', 'paces', 'stride'],
+  tez: ['quick'],
+  dheere: ['slow'],
+  hathiyar: ['weapon', 'rifle'],
+  shastra: ['weapon', 'rifle'],
+  bandook: ['rifle', 'weapon'],
+  nishaana: ['aiming', 'firing', 'marksmanship'],
+  kholna: ['stripping'],
+  jodna: ['assembling'],
+  rukawat: ['stoppage', 'stoppages'],
+  naksha: ['map'],
+  manchitra: ['map'],
+  shivir: ['camp', 'camps'],
+  badha: ['obstacle', 'obstacles'],
+  upasthiti: ['attendance', '75%'],
+  netritva: ['leadership'],
+  yogyata: ['eligibility'],
+  patrata: ['eligibility'],
+  safaai: ['cleaning', 'chindi'],
+  goli: ['round', 'rounds', 'ammunition'],
+  chalta: ['march'],
+}
+
+const words = (text: string) => {
+  const raw = text
     .toLowerCase()
     .replace(/[^a-z0-9\s°%]/g, ' ')
     .split(/\s+/)
     .filter((word) => word.length >= 2 && !STOP.has(word))
+  const expanded = new Set<string>(raw)
+  for (const w of raw) {
+    const syns = HINGLISH_SYNONYMS[w]
+    if (syns) syns.forEach((s) => expanded.add(s))
+  }
+  return [...expanded]
+}
 
 type Chunk = {
   lesson: Lesson
@@ -379,6 +413,51 @@ function directAnswer(question: string): ChatReply | null {
     )
     if (pattern.test(question) && /what|mean|full form|stand/.test(lower))
       return { reply: `${entry.term}\n${entry.detail}`, sources: [], mode: 'local' }
+  }
+
+  // Structured Weapon Spec Sheets (.22 Deluxe, 7.62mm SLR, 5.56mm INSAS)
+  const weaponMatch =
+    /(\.22|point\s*22|22\s*deluxe|22\s*rifle)/.test(lower)
+      ? nccWeapons[0]
+      : /\bslr\b|7\.62/.test(lower)
+        ? nccWeapons[1]
+        : /\binsas\b|5\.56/.test(lower)
+          ? nccWeapons[2]
+          : null
+
+  if (
+    weaponMatch &&
+    /spec|weight|wazan|length|lambai|range|calibre|mag|velocity|rate|detail|about|batao|tell|kya/.test(lower) &&
+    !/strip|kholna|stoppage|rukawat/.test(lower)
+  ) {
+    return {
+      reply: `**${weaponMatch.name}** (${weaponMatch.hindiName})\n\n- **Calibre:** ${weaponMatch.calibre}\n- **Weight:** ${weaponMatch.weight}\n- **Length:** ${weaponMatch.length}\n- **Effective Range:** ${weaponMatch.effectiveRange}\n- **Max Range:** ${weaponMatch.maxRange}\n- **Magazine Capacity:** ${weaponMatch.magCapacity}\n- **Muzzle Velocity:** ${weaponMatch.muzzleVelocity}\n- **Rate of Fire:** Normal ${weaponMatch.rateOfFire.normal} · Rapid ${weaponMatch.rateOfFire.rapid}\n- **Operation:** ${weaponMatch.systemOfOperation}\n\n**Exam Key Points**\n${weaponMatch.examPoints.map((pt) => `- ${pt}`).join('\n')}`,
+      sources: sourceFor('weapon-training'),
+      mode: 'local',
+    }
+  }
+
+  // Structured Drill Command Breakdown
+  for (const cmd of drillCommands) {
+    const cmdLower = cmd.command.toLowerCase()
+    if (lower.includes(cmdLower)) {
+      return {
+        reply: `**${cmd.command}** (${cmd.hindi})\n\n- **Cautionary (चेतावनी):** ${cmd.cautionary}\n- **Executive (कार्यकारी):** ${cmd.executive}\n- **Foot for Command:** ${cmd.foot}\n- **Action & Meaning:** ${cmd.meaning}`,
+        sources: sourceFor('drill'),
+        mode: 'local',
+      }
+    }
+  }
+
+  // Cadet Ranks Ladder (Army, Navy, Air Wing)
+  if (/\bcadet\s*ranks?\b/.test(lower)) {
+    return {
+      reply: `**NCC Cadet Ranks (Army · Navy · Air Force)**\n\n${cadetRanks
+        .map((r) => `- **Level ${r.level}:** Army: ${r.army} | Navy: ${r.navy} | Air: ${r.air} _(${r.insignia})_`)
+        .join('\n')}`,
+      sources: sourceFor('uniform-insignia'),
+      mode: 'local',
+    }
   }
 
   return null
