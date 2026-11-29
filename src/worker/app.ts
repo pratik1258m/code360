@@ -65,25 +65,6 @@ export function createApp(
 
   app.get('/api/health', (c) => c.json({ ok: true }))
 
-  // ONE-TIME seed reset — deletes only the two default seed rows so ensureSeeded
-  // re-creates them with correct PBKDF2 hashes on the next /api/session call.
-  // Protected by a secret token; remove this route after use.
-  app.get('/api/reseed', async (c) => {
-    if (!c.env.DB) return c.json({ error: 'No database.' }, 503)
-    const token = c.req.query('token')
-    if (!token || token !== 'NCC-RESET-2026') return c.json({ error: 'Forbidden.' }, 403)
-    await c.env.DB.batch([
-      c.env.DB.prepare("DELETE FROM users WHERE id IN ('cadet:admin', 'cadet:priyanshi')"),
-    ])
-    // Also clear the seeded WeakMap cache by forcing a fresh seed now
-    await ensureSeeded(
-      c.env.DB,
-      () => hashPassword('Admin@2026'),
-      () => hashPassword('Cadet@2026'),
-      'admin',
-    )
-    return c.json({ ok: true, message: 'Users re-seeded. admin/Admin@2026 and priyanshi/Cadet@2026 are ready.' })
-  })
   app.use('/api/*', async (c, next) => {
     c.header('Cache-Control', 'private, no-store')
     await next()
